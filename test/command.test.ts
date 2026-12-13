@@ -9,14 +9,13 @@ import {
 	parseContextCommand,
 	reportCommandMessage,
 	reportCompactionInProgress,
-	reportConfigCreation,
-	reportTuiOnly,
+	reportConfigDefaults,
 	reportUnsupportedPi,
+	reportViewUnavailable,
 	resolveRequestSnapshot,
 } from "../src/command.ts";
 import { CompactionState } from "../src/compaction.ts";
 import { MIN_PI_VERSION } from "../src/pi-version.ts";
-import { probeFailure } from "../src/probe/failure.ts";
 import { ProbeFilter } from "../src/probe/filter.ts";
 import { SilentProbe } from "../src/probe/silent-probe.ts";
 import { ProbeTrigger } from "../src/probe/trigger.ts";
@@ -35,6 +34,7 @@ function createNotifyingContext(): {
 		hasUI: true,
 		ui: { notify: (message: string, type: string) => notified.push({ message, type }) },
 	} as unknown as ExtensionCommandContext;
+
 	return { context, notified };
 }
 
@@ -84,16 +84,16 @@ test("reportCommandMessage sanitizes and caps untrusted message text", () => {
 	assert.ok(notified[1]?.message.endsWith("\u2026"));
 });
 
-test("reportTuiOnly names the refused view instead of the whole command", () => {
+test("reportViewUnavailable names the refused view instead of the whole command", () => {
 	const { context, notified } = createNotifyingContext();
 
-	reportTuiOnly(context, "usage");
-	reportTuiOnly(context, "injections");
+	reportViewUnavailable(context, "usage");
+	reportViewUnavailable(context, "injections");
 
 	// Only views are refused; /context config needs no UI and runs in every mode
 	assert.deepEqual(notified, [
-		{ message: "/context usage is available in TUI mode only.", type: "warning" },
-		{ message: "/context injections is available in TUI mode only.", type: "warning" },
+		{ message: "/context usage needs a UI that can show custom views.", type: "warning" },
+		{ message: "/context injections needs a UI that can show custom views.", type: "warning" },
 	]);
 });
 
@@ -115,24 +115,26 @@ test("reportUnsupportedPi names the required and the running Pi version", () => 
 	reportUnsupportedPi(context, "1.2.0");
 
 	assert.deepEqual(notified, [{
-		message: `/context requires Pi ${MIN_PI_VERSION} or newer; this is Pi 1.2.0. Nothing was captured.`,
+		message: `/context requires Pi ${MIN_PI_VERSION} or newer. This is Pi 1.2.0. Nothing was captured.`,
 		type: "error",
 	}]);
 });
 
-test("reportConfigCreation reports every create outcome with its own severity", () => {
+test("reportConfigDefaults reports every write outcome with its own severity", () => {
 	const { context, notified } = createNotifyingContext();
 	const filePath = "/agent/extensions/pi-context-view.json";
 
-	reportConfigCreation(context, { type: "created", filePath });
-	reportConfigCreation(context, { type: "exists", filePath });
+	reportConfigDefaults(context, { type: "created", filePath });
+	reportConfigDefaults(context, { type: "completed", filePath });
+	reportConfigDefaults(context, { type: "unchanged", filePath });
 	// OS error text is untrusted, so it must reach the terminal sanitized
-	reportConfigCreation(context, { type: "failed", filePath, reason: "EACCES: \u001b[31mdenied\u0007" });
+	reportConfigDefaults(context, { type: "failed", filePath, reason: "EACCES: \u001b[31mdenied\u0007" });
 
 	assert.deepEqual(notified, [
 		{ message: `Created default configuration: ${filePath}`, type: "info" },
-		{ message: `Configuration already exists; left unchanged: ${filePath}`, type: "warning" },
-		{ message: `Cannot create configuration at ${filePath}: EACCES: denied`, type: "error" },
+		{ message: `Configuration already exists. Added missing defaults: ${filePath}`, type: "info" },
+		{ message: `Configuration already has every setting. Left unchanged: ${filePath}`, type: "info" },
+		{ message: `Cannot write default configuration to ${filePath}: EACCES: denied`, type: "error" },
 	]);
 });
 
@@ -168,7 +170,6 @@ test("resolveRequestSnapshot sends the synthetic prompt inside the probe token s
 		"the send must carry this attempt's token");
 	assert.equal(readProbeToken(), undefined, "the token must not outlive the send");
 	assert.equal(result.type, "missing");
-	assert.ok(result.type === "missing" && result.degradedReason.includes("No agent run in this harness."));
 });
 
 test("resolveRequestSnapshot skips the probe when compaction starts while waiting for idle", async () => {
@@ -196,11 +197,11 @@ test("resolveRequestSnapshot skips the probe when compaction starts while waitin
 	assert.equal(waitedForIdle, true);
 	assert.equal(sentUserMessages, 0);
 	assert.equal(result.type, "missing");
-	assert.ok(result.type === "missing" && result.degradedReason.includes(probeFailure("compaction").reason));
 
-	const unusedAttempt = probe.start(1_000);
+	const unusedAttempt = probe.start({ timeoutMs: 1_000 });
 	assert.equal(unusedAttempt.started, true, "skipping compaction must not consume the runtime's probe attempt");
 	probe.fail("shutdown");
+
 	const outcome = await unusedAttempt.completion;
 	assert.equal(outcome.status === "failed" ? outcome.cause : undefined, "shutdown");
 });
@@ -223,6 +224,7 @@ test("resolveRequestSnapshot returns the latest snapshot without probing", async
 	store.publish(requestSnapshot(1, "synthetic-probe"));
 	const probe = await resolveRequestSnapshot(store, trigger, context, true);
 	store.publish(requestSnapshot(2, "real-turn"));
+
 	const real = await resolveRequestSnapshot(store, trigger, context, true);
 
 	assert.equal(probe.type === "snapshot" ? probe.snapshot.origin : undefined, "synthetic-probe");
@@ -231,7 +233,9 @@ test("resolveRequestSnapshot returns the latest snapshot without probing", async
 
 test("resolveRequestSnapshot takes a snapshot a running turn published before idle, without probing", async () => {
 	const store = new SnapshotStore();
-	const trigger = { request: async () => assert.fail("the running turn supplies the snapshot") } as unknown as ProbeTrigger;
+	const trigger = {
+		request: async () => assert.fail("the running turn supplies the snapshot"),
+	} as unknown as ProbeTrigger;
 	const context = {
 		waitForIdle: async () => store.publish(requestSnapshot(1, "real-turn")),
 	} as unknown as ExtensionCommandContext;
@@ -255,7 +259,6 @@ test("resolveRequestSnapshot asks ProbeTrigger once the store is empty and repor
 	const missing = await resolveRequestSnapshot(store, failing, context, true);
 	assert.equal(probed, 1);
 	assert.equal(missing.type, "missing");
-	assert.ok(missing.type === "missing" && missing.degradedReason.includes("fixture-probe-failure"));
 
 	const capturing = {
 		request: async () => {

@@ -63,7 +63,9 @@ its default base.
 
 Pi wraps independently replaceable sections in XML. Map `tools`, `rules`,
 `docs`, `addendum`, and `cwd` to Tools, Rules, Docs, Addendum, and Current Dir.
-Keep the unwrapped preamble separately.
+Keep the unwrapped preamble separately. Show the built-in extensions' `codemode`
+and `mcp_servers` sections as Codemode and MCP Servers. Both count as part of Pi's default
+prompt when present, so only changes from their saved text produce a diff.
 Read `project_context` instruction records and `skills` records as their existing
 aggregates. Overridden content that is not those generated records stays visible
 as a System Prompt part; never substitute stale loader content.
@@ -108,8 +110,9 @@ label. Its prompt references use the same unknown source.
 A tool item counts only its definition: name, description, and parameter
 schema. Pi renders the tool's snippet and guideline bullets into its prompt,
 so System Prompt counts them with the rest of its text. The tool keeps each
-matched bullet in a Tools or Rules section marked as counted in System
-Prompt. Such a section has zero tokens and contributes no counted text,
+matched bullet in a section marked as counted in System Prompt. The section
+is labeled `System Prompt › Tools` or `System Prompt › Rules`, after the part
+that counts it. Such a section has zero tokens and contributes no counted text,
 characters, or token shares. A bullet pi did not render as written gets no
 section.
 
@@ -135,7 +138,8 @@ keep those parts in the model and mark them as dropped. They must contain no
 pi-authored text. Their text holds only the extension lines that pi would
 otherwise have rendered, with references like rendered lines.
 
-Each tool also keeps its dropped snippet and guideline sections. Every dropped
+Each tool also keeps its dropped snippet and guideline sections, labeled the
+same way. Every dropped
 part or section has zero tokens and contributes no counted text, characters,
 or token shares. Do not count text pi never sent.
 

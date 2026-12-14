@@ -309,6 +309,10 @@ export function saveIconStyleName(name: string, filePath: string = getConfigFile
 		// from upstream, which writes the file in place.)
 		const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
 		try {
+			// codeql[js/insecure-temporary-file] tmpPath is a sibling of the
+			// user's own config file (not os.tmpdir()), created exclusively
+			// ("wx" refuses a pre-planted symlink) and immediately renamed over
+			// the target, so the temp name never serves a predictable path.
 			writeFileSync(tmpPath, text, { encoding: "utf8", flag: "wx" });
 			renameSync(tmpPath, filePath);
 		} catch (error) {

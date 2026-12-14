@@ -1,7 +1,7 @@
 /**
  * pi-context-view - inspect what occupies the model context.
  *
- * In TUI mode, structured capture publishes a snapshot of every request to
+ * Wherever Pi has a UI, structured capture publishes a snapshot of every request to
  * SnapshotStore, which keeps the latest one. Injections shows that request as it was sent;
  * Usage applies it to the current branch. Either view runs one on-demand
  * silent probe when opened before any request, unless configuration disables it. On a Pi version older than the
@@ -11,16 +11,17 @@
  */
 import { type ExtensionAPI, type ExtensionCommandContext, VERSION } from "@earendil-works/pi-coding-agent";
 
-import { type ConfigLoadResult, ConfigStore, createDefaultConfigFile } from "./config.ts";
+import { type ConfigLoadResult, ConfigStore, writeConfigDefaults } from "./config.ts";
 import {
 	CONTEXT_COMMAND_DESCRIPTION,
 	getContextArgumentCompletions,
 	parseContextCommand,
 	reportCommandMessage,
 	reportCompactionInProgress,
-	reportConfigCreation,
-	reportTuiOnly,
+	reportConfigDefaults,
+	reportIconStyleSave,
 	reportUnsupportedPi,
+	reportViewUnavailable,
 	type RequestSnapshotResult,
 	resolveRequestSnapshot,
 } from "./command.ts";
@@ -39,8 +40,9 @@ import { collectPromptSources } from "./prompt-additions.ts";
 import { buildUsageSnapshot } from "./replay.ts";
 import { readAutoCompactReserveTokens } from "./settings.ts";
 import { SnapshotStore } from "./snapshot.ts";
-import { showInjectionsView } from "./ui/injections-view.ts";
-import { showUsageView } from "./ui/usage-view.ts";
+import { type InjectionsViewInput, showInjectionsView } from "./ui/injections-view.ts";
+import { showUsageView, type UsageViewInput } from "./ui/usage-view.ts";
+import { InjectionsWebCard, PI_WEB_CLAIM_UI_EVENT, UsageWebCard, type WebCardClaim } from "./ui/web-card.ts";
 import { computeUsage, toReportedUsage } from "./usage.ts";
 
 /**
@@ -55,15 +57,20 @@ export default function (pi: ExtensionAPI, snapshots = new SnapshotStore(), conf
 	const compaction = new CompactionState();
 	const trigger = new ProbeTrigger({ pi, probe, snapshots, compaction });
 	const supported = isSupportedPiVersion(VERSION);
+	// Pi Web draws a claimed view with its card (ui/web-card.ts); other hosts have no listener
+	const claimWebCard = (claim: WebCardClaim) => pi.events.emit(PI_WEB_CLAIM_UI_EVENT, claim);
 
-	/** Open Injections on the latest request snapshot, or on the pi-native fallback without one. */
+	/**
+	 * Open Injections on the latest request snapshot, or on the pi-native fallback
+	 * without one. Resolves `false` when the host showed no view.
+	 */
 	async function openInjections(
 		ctx: ExtensionCommandContext,
 		latest: RequestSnapshotResult,
 		loadedConfig: ConfigLoadResult,
-	): Promise<void> {
+	): Promise<boolean> {
 		if (latest.type !== "snapshot") {
-			await showInjectionsView(ctx, {
+			return showInjections(ctx, {
 				snapshot: buildFallbackInjectionsSnapshot({
 					systemPrompt: ctx.getSystemPrompt(),
 					options: ctx.getSystemPromptOptions(),
@@ -71,14 +78,15 @@ export default function (pi: ExtensionAPI, snapshots = new SnapshotStore(), conf
 					activeToolNames: pi.getActiveTools(),
 					promptSources: collectPromptSources(pi.getAllTools(), pi.getCommands()),
 				}),
-				degradedReason: latest.type === "missing" ? latest.degradedReason : undefined,
+				requestMissing: latest.type === "missing",
 				probingDisabled: latest.type === "unprobed",
 				notices: loadedConfig.warnings,
 			});
-			return;
 		}
+
 		const snapshot = latest.snapshot;
-		await showInjectionsView(ctx, {
+
+		return showInjections(ctx, {
 			snapshot: buildInjectionsSnapshot({
 				snapshot,
 				entries: ctx.sessionManager.getEntries(),
@@ -95,12 +103,20 @@ export default function (pi: ExtensionAPI, snapshots = new SnapshotStore(), conf
 		});
 	}
 
-	/** Open Usage on the current branch with the latest request snapshot's changes applied. */
+	/** Open Injections, offering Pi Web its card. */
+	function showInjections(ctx: ExtensionCommandContext, input: InjectionsViewInput): Promise<boolean> {
+		return showInjectionsView(ctx, input, (theme) => claimWebCard(new InjectionsWebCard(input, theme).claim()));
+	}
+
+	/**
+	 * Open Usage on the current branch with the latest request snapshot's changes
+	 * applied. Resolves `false` when the host showed no view.
+	 */
 	async function openUsage(
 		ctx: ExtensionCommandContext,
 		latest: RequestSnapshotResult,
 		loadedConfig: ConfigLoadResult,
-	): Promise<void> {
+	): Promise<boolean> {
 		const { messages, branchMessages, systemChanges, forcedPrompt } = applyRequestSnapshot({
 			snapshot: latest.type === "snapshot" ? latest.snapshot : undefined,
 			entries: ctx.sessionManager.getEntries(),
@@ -117,7 +133,8 @@ export default function (pi: ExtensionAPI, snapshots = new SnapshotStore(), conf
 			activeToolNames: pi.getActiveTools(),
 			promptSources: collectPromptSources(pi.getAllTools(), pi.getCommands()),
 		});
-		await showUsageView(ctx, {
+
+		const input: UsageViewInput = {
 			usage: computeUsage({
 				snapshot: current,
 				messages,
@@ -127,13 +144,20 @@ export default function (pi: ExtensionAPI, snapshots = new SnapshotStore(), conf
 				nextRequestModel: resolveNextRequestModel(ctx.model, branchMessages),
 				autoCompactReserveTokens: readAutoCompactReserveTokens(pi, ctx.model),
 			}),
-			degradedReason: latest.type === "missing" ? latest.degradedReason : undefined,
 			probingDisabled: latest.type === "unprobed",
 			// Reported inside the view: a notification would stay hidden behind the fullscreen overlay
 			notices: loadedConfig.warnings,
 			categoryColors: loadedConfig.config.categoryColors,
 			mapSize: loadedConfig.config.mapSize,
-		});
+			iconStyles: loadedConfig.config.iconStyles,
+			iconStyleName: loadedConfig.config.iconStyleName,
+			onIconStyleChange: (name) => configStore.selectIconStyle(name),
+		};
+		const opened = await showUsageView(ctx, input, (theme) => claimWebCard(new UsageWebCard(input, theme).claim()));
+		// One write per view, however many styles the user cycled through
+		reportIconStyleSave(ctx, configStore.flush());
+
+		return opened;
 	}
 
 	pi.registerCommand("context", {
@@ -145,24 +169,28 @@ export default function (pi: ExtensionAPI, snapshots = new SnapshotStore(), conf
 				reportUnsupportedPi(ctx, VERSION);
 				return;
 			}
+
 			const command = parseContextCommand(args);
 			if (command.type === "invalid") {
 				reportCommandMessage(ctx, command.message, "error");
 				return;
 			}
-			// Creating the file needs no UI, so it stays available in every run mode
+			// Writing the defaults needs no UI, so it stays available in every run mode
 			if (command.type === "config") {
-				reportConfigCreation(ctx, createDefaultConfigFile());
+				reportConfigDefaults(ctx, writeConfigDefaults());
 				return;
 			}
-			if (ctx.mode !== "tui") {
-				reportTuiOnly(ctx, command.view);
+			// Pi's mode says nothing about hosts that render custom components outside
+			// its TUI; without any UI, no view can open
+			if (!ctx.hasUI) {
+				reportViewUnavailable(ctx, command.view);
 				return;
 			}
 			if (compaction.isActive) {
 				reportCompactionInProgress(ctx, command.view);
 				return;
 			}
+
 			// Loaded only when a view opens: the factory also runs where no view can
 			const loadedConfig = configStore.load();
 			const latest = await resolveRequestSnapshot(snapshots, trigger, ctx, loadedConfig.config.autoProbing);
@@ -171,13 +199,19 @@ export default function (pi: ExtensionAPI, snapshots = new SnapshotStore(), conf
 				reportCompactionInProgress(ctx, command.view);
 				return;
 			}
-			if (command.view === "injections") await openInjections(ctx, latest, loadedConfig);
-			else await openUsage(ctx, latest, loadedConfig);
+
+			const opened = command.view === "injections"
+				? await openInjections(ctx, latest, loadedConfig)
+				: await openUsage(ctx, latest, loadedConfig);
+			// Pi's RPC mode has a UI but returns from `custom()` without calling the factory
+			if (!opened)
+				reportViewUnavailable(ctx, command.view);
 		},
 	});
 
 	// Older Pi lacks events the capture and the probe rely on, so observe nothing there
-	if (!supported) return;
+	if (!supported)
+		return;
 
 	// Probe layer first: ProbeFilter's context_with_system handler must run before capture's
 	registerProbeFilter(pi, probeFilter);
@@ -186,6 +220,8 @@ export default function (pi: ExtensionAPI, snapshots = new SnapshotStore(), conf
 	registerCompactionTracking(pi, compaction);
 
 	pi.on("session_shutdown", () => {
+		// A view still open at shutdown never reaches its own save
+		configStore.flush();
 		snapshots.clear();
 	});
 }

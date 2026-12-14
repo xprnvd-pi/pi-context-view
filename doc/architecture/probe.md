@@ -26,8 +26,7 @@ If the store holds a snapshot, neither view needs a probe. Either view can
 request the shared one automatic attempt when the store is empty, unless the
 `autoProbing` setting is `false`: then the command resolves to `unprobed`
 without asking ProbeTrigger. Both views open the fallback with a description
-note instead of a degraded reason, because nothing failed; a captured real
-request still replaces it. Never probe
+note, because nothing failed; a captured real request still replaces it. Never probe
 in the background or repeat it on every view open: a probe runs other
 extensions' handlers ([side effects](#side-effects)).
 
@@ -47,7 +46,7 @@ extensions' handlers ([side effects](#side-effects)).
 - **ProbeTrigger** decides when to probe. The automatic policy allows at most
   one attempt per extension runtime; concurrent and later callers share its
   result. The command asks it only while the store holds no snapshot.
-  ProbeTrigger has no run-mode guard; the command keeps the TUI-only check.
+  ProbeTrigger has no run-mode guard; the command keeps the UI check.
 
 ## Probe Lifecycle
 
@@ -100,7 +99,8 @@ outcome.
 
 Use `sendUserMessage("")`, not `pi.sendMessage(..., { triggerTurn: true })`:
 a custom-message run skips `input` and handlers limited to
-`messageType === "user"`, so it is a worse approximation of a user prompt.
+`messageType === "user"`, so it is a worse approximation of a user prompt
+([rejected alternative](#rejected-alternative-custom-message-probe)).
 Abort at `turn_start`, not `before_provider_request`:
 some transports skip the payload hook, and a standard probe never reaches it
 ([below](#what-a-probe-run-reaches)).
@@ -115,7 +115,8 @@ For a physical model on Pi's standard runtime, the aborted run still:
 - fails authentication resolution on the already-aborted signal, before
   `before_provider_headers`, `before_provider_request`, or the provider stream
   implementation;
-- ends with an assistant error naming the physical provider, API, and model.
+- ends with an aborted assistant message naming the physical provider, API, and
+  model.
   `after_provider_response` and `provider_stream_event` do not fire.
 
 A probe therefore gets the structured capture, but normally no payload. Its
@@ -174,7 +175,8 @@ that run continue: it may be the user's prompt or another extension's message,
 so never abort or rewrite it.
 
 Keep watching for the probe run after the attempt ends. The attempt can end
-early, on timeout or because a foreign run failed it, while the probe's own run
+early, on timeout, on a passed stage limit, or because a foreign run failed it,
+while the probe's own run
 is still on its way. That run still carries the token, so it is still claimed,
 aborted, and sanitized.
 
@@ -230,6 +232,28 @@ probe when the sender's `input` handler runs first, including non-empty sends
 that the old checks would have left alone. A timeout or fallback does not fix
 that ownership mistake or guarantee that the original probe is aborted.
 
+### Rejected Alternative: Custom-Message Probe
+
+A probe started with
+`pi.sendMessage({ customType, display: false }, { triggerTurn: true })` works
+on Pi 1.5.2: `before_agent_start` carries the message, a `message_end`
+replacement blanks it, a `context_edit` omits its `custom_message` entry, and
+`ctx.abort()` at `turn_start` ends the run without a provider request.
+
+| Gain                                                                                   | Cost                                                                                                                              |
+| -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `customType` identifies the run exactly: no token, `input` reset, or nested-send limit | `input` handlers and handlers limited to `messageType === "user"` do not run, so the snapshot misses their contributions          |
+| No row on screen: the TUI skips a `display: false` custom message                      | A handler that reads `event.prompt` without checking `messageType` throws; Pi shows the error and drops that handler's result     |
+| No `input` handler can return `handled`, and Pi's prompt authentication check is skipped | While another run is active, Pi steers the message into that run instead of rejecting the send; Pi has no compaction guard here |
+|                                                                                        | Pi before 1.2.0 fires no `before_agent_start` for a custom-message run                                                            |
+
+The aborted assistant message has no `customType`, so role-and-timestamp
+identities and their persisted entry would stay in either design.
+
+Keep the user-message probe: nested sends are rare, while Pi's documentation
+tells handlers that act on prompts to check `messageType === "user"`, so the
+custom-message snapshot would miss the injections the views exist to show.
+
 ## Keeping Probe Messages Out of Real Context
 
 Track synthetic user and assistant messages by exact role and timestamp.
@@ -282,19 +306,19 @@ The blank-content check has a trade-off. If a later `message_end` handler adds
 content to the blank prompt, neither requests nor omission recognize it. If a
 `context_edit` replacement adds content, requests no longer filter it.
 
-Pi reports the probe's `turn_start` abort with an `error` stop reason:
-authentication rejects the already-aborted signal before streaming. Its error
-message is the `AbortError` text of the JavaScript runtime that runs Pi:
+Authentication rejects the probe's already-aborted signal before streaming. Pi
+reports this `turn_start` abort with an `aborted` stop reason since 1.5.1, and
+with `error` before. Its error message is the `AbortError` text of the JavaScript runtime that runs Pi:
 
 | Runtime                    | Error message                |
 | -------------------------- | ---------------------------- |
 | Node.js                    | `This operation was aborted` |
 | Bun (standalone pi binary) | `The operation was aborted.` |
 
-Blank such an error only for a recorded probe assistant with one of these exact
-messages. Any other stop reason, including `aborted`, provider errors, and
-cancellations of runs the probe does not own, remains visible. A runtime with
-other wording leaves the error row visible: add its exact message instead of
+Blank an `aborted` or `error` message only for a recorded probe assistant with
+one of these exact messages. Any other stop reason, provider errors, and
+cancellations of runs the probe does not own remain visible. A runtime with
+other wording leaves the abort row visible: add its exact message instead of
 matching abort text loosely.
 
 Blanking cleans agent state, later model contexts, and the saved session, but
@@ -305,8 +329,11 @@ disappears on reload or resume. Nothing of that text is sent or stored.
 
 Persist only role-and-timestamp identities in
 `pi-context-view:probe-identities` custom entries on `agent_settled` and
-`session_shutdown`. Restore all prior identities on `session_start`, including
-after resume, reload, and fork. Omission edits persist only target entry IDs
+`session_shutdown`. Each entry holds only the identities recorded since the
+runtime's last write, so the session grows linearly with probe count. Restore
+all prior identities on `session_start` by merging every entry, including
+after resume, reload, and fork. A fork keeps them: each entry follows its
+probe's messages on the same branch. Omission edits persist only target entry IDs
 and `null`. Neither record stores content.
 
 ## Preconditions, Failures, and Fallback
@@ -330,7 +357,8 @@ Before starting or consuming an attempt, use the fallback when:
 - compaction is active or `ctx.hasPendingMessages()` reports queued input;
 - the selected model is virtual (`api: "pi-virtual"`), since routing can make
   classifier calls or fail before capture;
-- idle cache warming is enabled, since its refresh uses a separate abort signal;
+- idle cache warming may still be warming an earlier request
+  ([idle warming](#idle-cache-warming));
 - known context usage exceeds `contextWindow - reserveTokens` while automatic
   compaction is enabled, using Pi's `shouldCompact()` and per-model settings;
 - Pi settings cannot be checked safely.
@@ -339,31 +367,79 @@ Compaction settings come from `pi.getSettings()`, so runtime changes apply; the
 Usage map's auto-compaction reserve reads the same source. The warming check
 also reads global settings with project settings disabled: Pi's warming mode is
 global-only, but the merged API can hide it under an ignored project override.
-An idle value in either source triggers fallback. Extensions cannot see an SDK
-host's custom agent directory, so this file read uses Pi's default directory,
-which honors `PI_CODING_AGENT_DIR`; an unsaved runtime warming change hidden by
-a project override is also missed. Never write or change Pi settings to make a
+An idle value in either source enables the live-run check of
+[idle warming](#idle-cache-warming). Extensions cannot see an SDK host's custom
+agent directory, so this file read uses Pi's default directory, which honors
+`PI_CODING_AGENT_DIR`; an unsaved runtime warming change hidden by a project
+override is also missed. Never write or change Pi settings to make a
 probe possible.
+
+### Idle Cache Warming
+
+Idle warming is Pi's default since 1.5.1. Pi's stream function starts a warm
+run for every session request, the probe's included, and that replaces the
+warm run of the last real request. The warm run has its own abort signal, so
+aborting the probe does not stop it:
+
+- **The probe's own warm run** ends at once. Pi refreshes only while the
+  current messages still start with the request's messages, and omitting the
+  probe at `turn_end` breaks that. Pi reports "conversation context changed"
+  and never sends the refresh.
+- **A live warm run of a real request** is cancelled, and its cache can then
+  expire. The next real request may pay a full cache write. This happens when
+  the store is empty while the session still warms, for example after
+  `/reload`, which keeps the session and its warmer.
+
+Extensions cannot read the warmer's state, so with idle warming the trigger
+falls back while a warm run may be live: the selected model has `promptCache`
+lifetimes and the newest assistant message on the branch is younger than Pi's
+idle limit `CACHE_WARMING_MAX_IDLE_AGE_MS` (30 minutes). That message never
+precedes its request's warm run. The check is conservative: it also falls back
+after a restart or session switch, whose warmer starts empty, and when Pi has
+already stopped warming for cost reasons.
 
 These are conservative checks, not a lock on Pi or other extensions. Unknown
 usage does not block probing; pre-prompt overflow recovery, hidden `nextTurn`
 messages (not reported by `hasPendingMessages()`), later model or settings
-changes, and arbitrary extension side effects remain possible. Default
-`streaming` warming remains enabled in Pi and stops on settlement; slow
-handlers or other extensions can still affect it. The nested-send ownership
+changes, and arbitrary extension side effects remain possible. Slow handlers
+or other extensions can still affect cache warming. The nested-send ownership
 limitation also remains. Strict zero-provider-request guarantees require
 passive capture.
 
 Any skipped precondition above, a missing model, missing authentication, a
-startup failure, a timeout, a nested send, or a probe that settles without a
-request snapshot reports a precise reason that extension additions were not
-observed. Each failure also carries a typed cause from `src/probe/failure.ts`;
-callers and tests branch on the cause, while the reason is display text.
-Injections then shows a current prompt/tool snapshot; Usage counts the current
-branch without request changes. Neither fallback enters the store.
+startup failure, a timeout, a run that did not start in time, a nested send, or a probe that settles without a
+request snapshot reports a precise reason. Each failure also carries a typed cause from `src/probe/failure.ts`;
+callers and tests branch on the cause, while the reason is diagnostic text
+that neither view shows.
+Injections then shows a current prompt/tool snapshot with a description note;
+Usage counts the current branch without request changes and shows nothing. Neither fallback enters the store.
 
-Always restore the working-row state in `finally`. If the probe times out,
-keep tracking its run until it settles: delayed synthetic messages must still
+Pi does not tell the probe that its run never started. `pi.sendUserMessage()`
+returns nothing: Pi catches a rejected send and reports it as an extension
+error of its own. The `startup` cause therefore covers only a synchronous
+throw. No run starts, and no event reports it, when:
+
+- another extension's `input` handler returns `handled`;
+- Pi rejects the prompt, for example because compaction or another run started
+  after the preconditions passed, or authentication stopped resolving.
+
+Two stage limits stand in for the missing signal, so the attempt does not wait
+for its full 5-second timeout. Passing either one fails the attempt with the
+`no-run` cause:
+
+| Stage                                                 | Limit | Runs inside it                                                                                                                 |
+| ----------------------------------------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Send to this extension's `input` handler              | 1 s   | Earlier extensions' `input` handlers                                                                                           |
+| That `input` to this extension's `before_agent_start` | 2 s   | Later `input` handlers, Pi's authentication and pre-prompt compaction checks, earlier extensions' `before_agent_start` handlers |
+
+The limits are a guess, not a signal: `no-run` does not tell a `handled` input
+from a rejected prompt, and a slow handler inside a stage fails a probe that
+would have started. The second limit is longer because `before_agent_start`
+handlers may do slow work. Claiming the run ends the stage limits; the
+5-second timeout then covers the run until it settles.
+
+Always restore the working-row state in `finally`. If the probe times out or
+passes a stage limit, keep tracking its run until it settles: delayed synthetic messages must still
 be sanitized and filtered.
 
 ## Side Effects
@@ -384,10 +460,10 @@ Usage repeatedly:
 - Pi's pre-prompt compaction check runs before `before_agent_start` and can
   start auto-compaction, which sends a summary request. The context-usage
   precondition approximates Pi's threshold check; it cannot predict every case.
-- The agent stream function starts warming bookkeeping and cancels the warm run
-  of the last real request. Default `streaming` warming stops at settlement;
-  the trigger skips idle warming. Slow handlers, later settings changes, and
-  other extensions can still affect this path.
+- The agent stream function starts a warm run for the probe's request and
+  cancels the warm run of the last real request. The probe's own warm run
+  never sends a refresh ([idle warming](#idle-cache-warming)). Slow handlers,
+  later settings changes, and other extensions can still affect this path.
 - A `context_edit` makes Pi distrust earlier reported usage, so its next
   pre-prompt compaction check and `getContextUsage()` estimate the context size
   until a later response reports usage again.

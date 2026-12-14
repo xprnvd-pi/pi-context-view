@@ -11,7 +11,7 @@
  * absent file or omitted value is silent; unreadable, unparseable, and invalid
  * configuration warns and degrades to defaults instead of failing a view.
  */
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { getAgentDir, type ThemeColor } from "@earendil-works/pi-coding-agent";
@@ -303,7 +303,22 @@ export function saveIconStyleName(name: string, filePath: string = getConfigFile
 	try {
 		const text = setIconStyleEntry(readConfigText(filePath) ?? EMPTY_CONFIG_TEXT, name);
 		mkdirSync(dirname(filePath), { recursive: true });
-		writeFileSync(filePath, text, "utf8");
+		// Atomic replace via an exclusively-created sibling temp file: a crash
+		// mid-write cannot truncate the config, and rename replaces a symlinked
+		// config path itself instead of writing through it. (Fork divergence
+		// from upstream, which writes the file in place.)
+		const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+		try {
+			writeFileSync(tmpPath, text, { encoding: "utf8", flag: "wx" });
+			renameSync(tmpPath, filePath);
+		} catch (error) {
+			try {
+				unlinkSync(tmpPath);
+			} catch {
+				// Temp file was never created or is already gone.
+			}
+			throw error;
+		}
 
 		return { type: "saved", filePath };
 	} catch (error) {
